@@ -1,18 +1,9 @@
 # ==================================================================
-#  AprilTag + UART2 —— 定时打印全套数据版
+#  脚本 2/2  ——  实战：θ_cam = θ_mount + IMU_SIGN·imu_pitch
 # ==================================================================
-#  【打印内容】每 PRINT_EVERY 帧打一次，分两行：
-#
-#    #120 tx=-0.0012 ty=-0.0023 tz=-0.2460 uup=(+0.01,-1.00,-0.07)
-#         D=0.2455 h=-0.0160 hp=-0.0500 | d1=+0.0000 d1f=+0.0000
-#         | D2建议=0.0500 fps=22.3
-#
-#    第 1 行 = PnP 原始输出（乘 SIZE 后的米值）+ 当前实测姿态
-#    第 2 行 = 派生量：距离 / 高度 / 平台高度 / 高度差 / 理想D2 / 帧率
-#
-#  【两个标定常数】
-#    SIN_TH : 相机歪角正弦（前后移动拟合 ty 对 D 的斜率）
-#    D2     : 零点偏移（平齐时 D2 = SIZE + D3 − h）
+#  【必须先做】跑脚本 1 标定，把 THETA_MOUNT / IMU_SIGN 填到这里
+#  【验收】车原地倾斜 3°，d1 变化应 < 1 mm
+#          变了 → 两个脚本的 IMU_SIGN 都改 -1.0，重标
 # ==================================================================
 
 import time, math, os, gc
@@ -28,7 +19,7 @@ fpioa.set_function(11, FPIOA.UART2_TXD)
 fpioa.set_function(12, FPIOA.UART2_RXD)
 uart = UART(UART.UART2, 115200)
 
-# ---------------- 分辨率与内参 ----------------
+# ---------------- 内参 ----------------
 DETECT_WIDTH  = 640
 DETECT_HEIGHT = 480
 f_x = 790.62
@@ -37,25 +28,25 @@ c_x = 320.36
 c_y = 247.18
 
 # ---------------- 尺寸常量 ----------------
-SIZE = 0.0195      # 半码长(米)
-D3   = 0.0255      # 码底 → 头部平台面
-D2   = 0.0498  # 零点偏移（按"建议D2"重标后填）
+SIZE = 0.024      # 半码长(米)
+D3   = 0.0155     # 码底 → 头部平台面
+D2   = 0.0548     # 零点偏移（平齐时 D2 = SIZE + D3 − h）
 
-# ---------------- 相机歪角 ----------------
-SIN_TH = 0.0498
-COS_TH = math.sqrt(1.0 - SIN_TH * SIN_TH)
+# ---------------- ★ 标定结果（来自脚本 1） ----------------
+IMU_SIGN    = 1.0        # ★
+THETA_MOUNT = 0.00000    # ★ 填脚本 1 给的 THETA_MOUNT (rad)
 
 # ---------------- 其它 ----------------
-TAG_ID = 1
+TAG_ID = 0
 TZ_MIN, TZ_MAX = 0.08, 0.90
-ALPHA = 0.25          # EMA 系数
-MEDIAN_N = 7          # 中值窗口
-PRINT_EVERY = 1      # 每多少帧打印一次（60 ≈ 每 2~3 秒一行）
+ALPHA = 0.25
+MEDIAN_N = 7
+PRINT_EVERY = 20
 EDGE_MARGIN = 0
+IMU_TIMEOUT_MS = 500
 
 
-# ---------------- UART 帧 ----------------
-# [AA][55] + <lat:4B> + <D:4B> + <d1:4B> + [XOR] = 15 字节
+# ---------------- UART 发送 ----------------
 def send_frame(lat, dist, d1):
     payload = struct.pack('<fff', lat, dist, d1)
     chk = 0
@@ -64,7 +55,72 @@ def send_frame(lat, dist, d1):
     uart.write(bytes([0xAA, 0x55]) + payload + bytes([chk]))
 
 
-# ---------------- 旋转矩阵（只为打印 uup 用） ----------------
+# ---------------- ★ IMU 接收 ----------------
+IMU_LEN = 7
+_imu_buf = bytearray()
+imu_pitch = 0.0
+imu_ms = 0
+imu_lost = True
+
+
+def imu_poll():
+    global _imu_buf
+    try:
+        n = uart.any()
+    except Exception:
+        n = 0
+    if n:
+        try:
+            d = uart.read(n)
+        except Exception:
+            d = None
+        if d:
+            _imu_buf.extend(d)
+            if len(_imu_buf) > 256:
+                del _imu_buf[0:len(_imu_buf) - 256]
+
+    val = None
+    while True:
+        i = -1
+        for k in range(len(_imu_buf) - 1):
+            if _imu_buf[k] == 0xAA and _imu_buf[k+1] == 0x55:
+                i = k
+                break
+        if i < 0:
+            if len(_imu_buf) > 1:
+                del _imu_buf[0:len(_imu_buf) - 1]
+            break
+        if len(_imu_buf) - i < IMU_LEN:
+            if i:
+                del _imu_buf[0:i]
+            break
+        pay = _imu_buf[i+2:i+6]
+        chk = 0
+        for b in pay:
+            chk ^= b
+        if chk == _imu_buf[i+6]:
+            p = struct.unpack('<f', bytes(pay))[0]
+            del _imu_buf[0:i+IMU_LEN]
+            if -1.6 < p < 1.6:
+                val = p
+            break
+        else:
+            del _imu_buf[0:i+2]
+    return val
+
+
+def update_imu(now):
+    global imu_pitch, imu_ms, imu_lost
+    v = imu_poll()
+    if v is not None:
+        imu_pitch = v
+        imu_ms = now
+        imu_lost = False
+    elif (not imu_lost) and time.ticks_diff(now, imu_ms) > IMU_TIMEOUT_MS:
+        imu_lost = True        # 只是标记，继续用最后已知值
+
+
+# ---------------- 旋转矩阵（只为打印 uup） ----------------
 def _rot_x(a):
     c, s = math.cos(a), math.sin(a)
     return ((1.0, 0.0, 0.0), (0.0, c, -s), (0.0, s, c))
@@ -93,7 +149,6 @@ def _mm(A, B):
 
 
 def build_R(rx, ry, rz):
-    """R = Rz·Ry·Rx，R 的列 = 标签各轴在相机系中的方向"""
     return _mm(_mm(_rot_z(rz), _rot_y(ry)), _rot_x(rx))
 
 
@@ -103,7 +158,8 @@ try:
     sensor.reset()
     sensor.set_framesize(width=DETECT_WIDTH, height=DETECT_HEIGHT)
     sensor.set_pixformat(Sensor.GRAYSCALE)
-    Display.init(Display.VIRT, width=DETECT_WIDTH, height=DETECT_HEIGHT, fps=60, to_ide=True)
+    Display.init(Display.VIRT, width=DETECT_WIDTH, height=DETECT_HEIGHT,
+                 fps=60, to_ide=True)
     sensor.run()
 
     fps = time.clock()
@@ -116,6 +172,9 @@ try:
         os.exitpoint()
         img = sensor.snapshot()
         n += 1
+        now = time.ticks_ms()
+
+        update_imu(now)                                    # ★
 
         # ---------- 找面积最大的目标标签 ----------
         best = None
@@ -135,24 +194,24 @@ try:
                        r[1] + r[3] <= DETECT_HEIGHT - EDGE_MARGIN)
 
             if in_view:
-                # ===== PnP 原始输出（米） =====
                 tx = best.x_translation() * SIZE
                 ty = best.y_translation() * SIZE
                 tz = best.z_translation() * SIZE
-                dist_raw = math.sqrt(tx * tx + ty * ty + tz * tz)
+                dist_raw = math.sqrt(tx*tx + ty*ty + tz*tz)
 
                 if TZ_MIN <= dist_raw <= TZ_MAX:
 
-                    # ===== 精确解（两式联立，D 已消掉） =====
-                    #   ty =  D·sinθ + h·cosθ
-                    #   tz = −D·cosθ + h·sinθ
-                    h = ty * COS_TH + tz * SIN_TH      # 码中心相对相机的高度
-                    D = ty * SIN_TH - tz * COS_TH      # 水平距离
+                    # ===== ★ 每帧算 θ_cam =====
+                    theta  = THETA_MOUNT + IMU_SIGN * imu_pitch
+                    SIN_TH = math.sin(theta)
+                    COS_TH = math.cos(theta)
+
+                    h = ty * COS_TH + tz * SIN_TH
+                    D = ty * SIN_TH - tz * COS_TH
 
                     h_platform = h - SIZE - D3
                     d1_raw = h_platform + D2
 
-                    # ===== 中值 + EMA =====
                     d1_buf.append(d1_raw)
                     if len(d1_buf) > MEDIAN_N:
                         d1_buf.pop(0)
@@ -162,29 +221,28 @@ try:
                     else:
                         d1_f = ALPHA * med + (1.0 - ALPHA) * d1_f
 
-                    # ===== 发串口 =====
                     send_frame(tx, D, d1_f)
 
-                    # ===== 画面标记 =====
                     img.draw_rectangle([r[0], r[1], r[2], r[3]], color=(255, 0, 0))
                     img.draw_cross(best.cx(), best.cy(), color=(0, 255, 0))
 
-                    # ===== 打印全套 =====
                     if n % PRINT_EVERY == 0:
-                        # 顺便算一下"实测姿态"，方便和标定的 SIN_TH 对照
                         R = build_R(best.x_rotation(),
                                     best.y_rotation(),
                                     best.z_rotation())
                         uup = (R[0][1], R[1][1], R[2][1])
 
-                        print("#%d tx=%+.4f ty=%+.4f tz=%+.4f uup=(%+.2f,%+.2f,%+.2f)" %
-                              (n, tx, ty, tz, uup[0], uup[1], uup[2]))
-                        print("     D=%.4f h=%+.4f hp=%+.4f | d1=%+.4f d1f=%+.4f | D2建议=%.4f fps=%.1f" %
-                              (D, h, h_platform, d1_raw, d1_f,
-                               SIZE + D3 - h, fps.fps()))
+                        print("#%d tx=%+.4f ty=%+.4f tz=%+.4f uup=(%+.2f,%+.2f,%+.2f)"
+                              % (n, tx, ty, tz, uup[0], uup[1], uup[2]))
+                        print("     D=%.4f h=%+.4f hp=%+.4f | d1=%+.4f d1f=%+.4f"
+                              " | th=%+.2f P0=%+.2f imu=%s fps=%.1f"
+                              % (D, h, h_platform, d1_raw, d1_f,
+                                 math.degrees(theta),
+                                 math.degrees(imu_pitch),
+                                 "LOST" if imu_lost else "OK",
+                                 fps.fps()))
 
         Display.show_image(img)
-
         if n % 100 == 0:
             gc.collect()
 
