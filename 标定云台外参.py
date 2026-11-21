@@ -1,6 +1,13 @@
 # ==================================================================
-#  脚本 1/2  v4 —— θ_mount 标定（批采集模式）
+#  脚本 1/2  v4.1 —— θ_mount 标定（批采集模式 + 电控 H7 协议）
 # ==================================================================
+#  【本版改动】
+#     串口协议改成与电控 H7 的 uart_api 完全一致：
+#         ['D']['X'][LEN=4][float32 小端 4B][CRC8]   共 8 字节
+#         CRC8 = poly 0x07，init 0x00，覆盖前 7 字节
+#         pitch 由电控以【度】发送，本代码自动转【弧度】
+#     其余逻辑（批采集、状态机、拟合）一行未动。
+#
 #  【流程】
 #     停稳 → 打印 8 行 → 自动停止打印 →（你移动标签）
 #          → 检测到位置变了 → 等下一次停稳 → 再打印 8 行 …
@@ -18,7 +25,9 @@
 #     ty    = PnP 的 y，单位米
 #     tx    = PnP 的 x，单位米
 #     w     = 标签在画面里的像素宽
-#     p0    = IMU 的 pitch，单位弧度（没接就一直 0.00000）
+#     p0    = IMU 的 pitch，单位【弧度】
+#             （电控发的是"度"，代码里已自动转弧度；
+#               没接 IMU 就一直 0.00000）
 # ==================================================================
 
 import time, math, os, gc
@@ -94,25 +103,58 @@ IMU_SIGN      = 1.0      # IMU pitch 符号。
                          #   验收（车倾斜 3° 看 d1）不过就改 -1.0
                          #   ★ 改这个必须回脚本 1 重新标定
 
-# ---------- H. 串口帧格式 ----------
-HDR       = b'DX'        # 帧头。脚本 1 和脚本 2 必须完全一样
-HDR_LEN   = len(HDR)     # 自动：这里是 2
-FRAME_LEN = HDR_LEN + 4 + 1   # 帧长 = 帧头 + float + 校验 = 7
+# ---------- H. 串口帧格式（与电控 H7 的 uart_api 严格对齐）----------
+#  一帧 8 字节：
+#     [0]  'D'  = 0x44
+#     [1]  'X'  = 0x58
+#     [2]  LEN  = payload 长度 = 4
+#     [3..6]    float32 小端（pitch，单位：度）
+#     [7]  CRC8 = 覆盖前 7 字节（含帧头 D X LEN）
+#
+#  CRC8 参数：poly = 0x07，init = 0x00，无反转、无末尾异或
+#             —— 和电控 vis_crc8() 逐位一致，这个不能改
+HDR0           = 0x44     # 'D'
+HDR1           = 0x58     # 'X'
+PAYLOAD_LEN    = 4        # 只装一个 float
+FRAME_MAX      = 20       # 和电控 VIS_FRAME_MAX 一致，用于防越界
+FRAME_LEN      = 3 + PAYLOAD_LEN + 1      # = 8 字节
+
+PITCH_UNIT_DEG = True     # ★ 电控发的是"度"（imu->Angles.pitch），
+                          #   这里转成弧度再交给拟合。
+                          #   如果以后电控改成直接发弧度，把它设成 False
 
 
 # ==================================================================
 #  串口接收
 # ==================================================================
-_rx_buf = bytearray()    # 攒半截帧用的缓冲区
+_rx_buf = bytearray()     # 攒半截帧用的缓冲区
+
+
+def _crc8(buf, n):
+    """
+    CRC-8/ATM：poly = 0x07，init = 0x00
+    必须和电控的 vis_crc8() 完全一致，否则一帧都校验不过。
+    """
+    crc = 0
+    for i in range(n):
+        crc ^= buf[i]                    # 先异或进当前字节
+        for _ in range(8):               # 再逐位处理
+            if crc & 0x80:               # 最高位是 1
+                crc = ((crc << 1) ^ 0x07) & 0xFF
+            else:                        # 最高位是 0
+                crc = (crc << 1) & 0xFF
+    return crc
 
 
 def recv_value():
     """
-    从串口字节流里拼出一个完整帧，返回里面的 float。
+    电控 → K230：从字节流里拼出一帧，返回 pitch【弧度】。
     一帧完整的都没有 → 返回 None。
 
+    帧格式：['D']['X'][LEN=4][float 4B][CRC8]  共 8 字节
+
     为什么需要它：串口只给字节顺序，不告诉你哪几个字节是一帧。
-    所以要靠帧头定位、靠 XOR 校验确认。
+    所以要靠帧头定位、靠 LEN 定长、靠 CRC8 确认。
     """
     global _rx_buf
 
@@ -135,46 +177,61 @@ def recv_value():
 
     # ---- 2. 反复找帧、解帧 ----
     while True:
-        # 2.1 找帧头位置 i
+        # 2.1 找帧头 'D''X'
         i = -1
-        for k in range(len(_rx_buf) - HDR_LEN + 1):
-            ok = True
-            for j in range(HDR_LEN):
-                if _rx_buf[k + j] != HDR[j]:
-                    ok = False
-                    break
-            if ok:
+        for k in range(len(_rx_buf) - 1):
+            if _rx_buf[k] == HDR0 and _rx_buf[k + 1] == HDR1:
                 i = k
                 break
 
-        # 2.2 没找到：只留最后 HDR_LEN-1 字节（可能是半个帧头）
+        # 2.2 没找到：只留最后 1 字节（可能是半个 'DX'）
         if i < 0:
-            if len(_rx_buf) > HDR_LEN - 1:
-                del _rx_buf[0:len(_rx_buf) - (HDR_LEN - 1)]
+            if len(_rx_buf) > 1:
+                del _rx_buf[0:len(_rx_buf) - 1]
             break
 
-        # 2.3 找到但没收齐：删掉帧头前的垃圾，剩下的等下次
-        if len(_rx_buf) - i < FRAME_LEN:
+        # 2.3 至少要 3 字节，才能读到 LEN 那个字节
+        if len(_rx_buf) - i < 3:
+            if i:
+                del _rx_buf[0:i]     # 帧头之前的垃圾先删掉
+            break
+
+        plen  = _rx_buf[i + 2]       # payload 长度
+        total = 3 + plen + 1         # 帧头2 + LEN1 + payload + CRC1
+
+        # 2.4 长度非法 → 这个 'DX' 是数据里巧合出现的，丢 1 字节重找
+        if total > FRAME_MAX:
+            del _rx_buf[0:i + 1]
+            continue
+
+        # 2.5 整帧还没收齐 → 等下次调用接着拼
+        if len(_rx_buf) - i < total:
             if i:
                 del _rx_buf[0:i]
             break
 
-        # 2.4 取 4 个数据字节算校验
-        q0 = i + HDR_LEN
-        pay = _rx_buf[q0:q0 + 4]
-        chk = 0
-        for b in pay:
-            chk ^= b
+        # 2.6 校验：CRC 覆盖前 total-1 字节（含帧头）
+        crc_calc = _crc8(_rx_buf[i:i + total - 1], total - 1)
+        crc_recv = _rx_buf[i + total - 1]
 
-        if chk == _rx_buf[q0 + 4]:
-            # ✅ 校验过 = 真帧
-            v = struct.unpack('<f', bytes(pay))[0]
-            del _rx_buf[0:i + FRAME_LEN]
-            if -1.6 < v < 1.6:       # 合理性：pitch 不会超过 ±91°
-                val = v
+        if crc_calc == crc_recv:
+            # ✅ 校验通过 = 真帧
+            if plen == PAYLOAD_LEN:
+                # 取 payload 的 4 字节，解成 float
+                raw = struct.unpack('<f', bytes(_rx_buf[i + 3:i + 7]))[0]
+
+                # ★ 度 → 弧度（电控发的是度）
+                if PITCH_UNIT_DEG:
+                    raw = raw * 0.017453292519943295
+
+                # 弧度范围检查：pitch 不会超过 ±1.6 rad（≈±91°）
+                if -1.6 < raw < 1.6:
+                    val = raw
+
+            del _rx_buf[0:i + total]
             continue                 # 继续清缓冲，要最新的那个
         else:
-            # ❌ 假帧头：只丢 1 字节，避免把真帧头一起删了
+            # ❌ 假帧头：只丢 1 字节，避免把藏在后面的真帧头一起删了
             del _rx_buf[0:i + 1]
 
     return val
@@ -236,7 +293,7 @@ def final_block(pts, imu_n, imu_sum, imu_lo, imu_hi):
     th_cam = math.atan(-a)
     sp = span_of(pts)
 
-    # P0 = 本次标定期间 IMU 的均值
+    # P0 = 本次标定期间 IMU 的均值（已经是弧度）
     P0 = (imu_sum / imu_n) if imu_n else None
     jit = (imu_hi - imu_lo) if imu_n else 0.0      # 抖动 = 最大值 − 最小值
 
@@ -306,7 +363,7 @@ try:
     fps = time.clock()
 
     n        = 0         # 帧计数
-    p0       = 0.0       # 最近一次收到的 IMU pitch
+    p0       = 0.0       # 最近一次收到的 IMU pitch（弧度）
     win      = []        # 最近 NDET 次检出：(tx, ty, tz, 时间戳)
     loss_ms  = 0         # 最近一次看到标签的时刻
     small_n  = 0         # 标签太小的计数（用于限流报警）
@@ -331,6 +388,12 @@ try:
             imu_sum += v
             if v < imu_lo: imu_lo = v
             if v > imu_hi: imu_hi = v
+
+        # ---- 诊断（不需要可整段删掉）----
+        # 每 200 帧报一次 IMU 收帧情况，用来确认新协议通没通
+        if n % 200 == 0:
+            print("# IMU 帧=%d  p0=%.5f rad (%.2f°)"
+                  % (imu_n, p0, math.degrees(p0)))
 
         # ----------------------------------------------------
         # 2. 找画面里面积最大的标签
