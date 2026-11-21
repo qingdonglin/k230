@@ -1,37 +1,31 @@
 # ==================================================================
-#  脚本 1/2  v4.1 —— θ_mount 标定（批采集模式 + 电控 H7 协议）
+#  脚本 1/2  v5.0 —— θ_mount 标定（批采集模式 + 电控 H7 协议）
 # ==================================================================
-#  【本版改动】
-#     串口协议改成与电控 H7 的 uart_api 完全一致：
-#         ['D']['X'][LEN=4][float32 小端 4B][CRC8]   共 8 字节
-#         CRC8 = poly 0x07，init 0x00，覆盖前 7 字节
-#         pitch 由电控以【度】发送，本代码自动转【弧度】
-#     其余逻辑（批采集、状态机、拟合）一行未动。
+#  【相对 v4.2 的改动】
+#    ① 分辨率 640x480 → 320x240（和实战脚本一致）
+#       MIN_TAG_PX 110 → 55
+#    ② UART 改成"相机/显示初始化之后"再创建
+#       （有些固件会在 Sensor 初始化时重置 FPIOA，提前建的 UART 会失效）
+#    ③ ★ 收串口改成一帧连读 80 次
+#       这个固件 uart.read(n) 一次只返回 1 字节，
+#       只读一次的话每秒只能收到 30 字节（应该 800）
+#    ④ 连读循环里插 os.exitpoint()，IDE 点"停止"能立刻响应
+#    ⑤ IMU 统计改成"每解出一帧就计入"，P0 均值才准
+#    ⑥ 新增启动自检：相机起来后测 500ms 能收多少字节
 #
 #  【流程】
 #     停稳 → 打印 8 行 → 自动停止打印 →（你移动标签）
 #          → 检测到位置变了 → 等下一次停稳 → 再打印 8 行 …
-#
 #     每一批 8 行 = 一个点，批结束自动并入直线拟合
 #
 #  【输出】
-#     # 开头的行  → 提示信息（进度、状态、报警）
+#     # 开头的行  → 提示信息
 #     数字行      → CSV，可直接粘进 Excel
-#
-#  【CSV 格式】
 #     point, tz, ty, tx, w, p0
-#     point = 第几个点（同一批 8 行编号相同）
-#     tz    = PnP 的 z，单位米，恒为负
-#     ty    = PnP 的 y，单位米
-#     tx    = PnP 的 x，单位米
-#     w     = 标签在画面里的像素宽
-#     p0    = IMU 的 pitch，单位【弧度】
-#             （电控发的是"度"，代码里已自动转弧度；
-#               没接 IMU 就一直 0.00000）
 # ==================================================================
 
 import time, math, os, gc
-import struct                        # struct：float ↔ 4 字节互转
+import struct
 from machine import UART, FPIOA
 from media.sensor import *
 from media.display import *
@@ -39,111 +33,87 @@ from media.media import *
 
 
 # ==================================================================
-#  参数区 —— 需要调整的都在这里
+#  参数区
 # ==================================================================
 
-# ---------- A. 相机硬件（换了分辨率就必须整套换，不能混用）----------
-DETECT_WIDTH  = 640      # 采集分辨率宽。改 320 时，下面四个内参全要换
-DETECT_HEIGHT = 480      # 采集分辨率高
-f_x = 790.62             # x 方向焦距（像素），640x480 专用
-f_y = 790.41             # y 方向焦距（像素）
-c_x = 320.36             # 光心 x（像素）
-c_y = 247.18             # 光心 y（像素），不是 240，偏下 7px 属正常
+# ---------- A. 相机硬件（320x240 专用）----------
+DETECT_WIDTH  = 320
+DETECT_HEIGHT = 240
+f_x = 395.3              # 320x240 内参（不能和 640 的混用）
+f_y = 395.2
+c_x = 160.2
+c_y = 123.6
 
-# ---------- B. 标签尺寸（必须卡尺量，不能用标称值）----------
-SIZE = 0.024             # 半码长(米) = 黑框外边长 ÷ 2。
+# ---------- B. 标签尺寸（卡尺量）----------
+SIZE = 0.024             # 半码长(米) = 黑框外边长 ÷ 2
                          #   64mm 码填 0.032；70mm 码填 0.035
-                         #   填错 1%，距离就错 1%，θ 也跟着错
 
 # ---------- C. 批采集节奏 ----------
-N_PER_POINT = 8          # 每个点采几行。
-                         #   4~6 = 快，但平均效果差
-                         #   8   = 推荐
-                         #   12  = 更稳，但一次要停更久
-MOVE_DZ     = 0.020      # 判定"你移动了"的距离阈值（米）。
-                         #   采完一批后，tz 偏离上一批 >2cm 才算移动
-                         #   你每次只移动 1.5cm → 改成 0.012
-                         #   手抖误触发新点 → 加大到 0.03
+N_PER_POINT = 8          # 每个点采几行
+MOVE_DZ     = 0.020      # 判定"你移动了"的距离阈值（米）
+                         #   每次只移 1.5cm → 改成 0.012
+                         #   手抖误触发 → 加大到 0.03
 
-# ---------- D. 停稳判定（判断"手停住了没"）----------
-                        # 原理：看最近 NDET 次「成功检出」的数据波动
-NDET        = 8          # 看最近几次检出。
-                         #   5 = 判定快，但容易被噪声骗
-                         #   8 = 推荐
-                         #   12 = 更严，但要求停更久
-STALE_MS    = 2000       # 这 NDET 次检出必须落在多少毫秒内。
-                         #   防止"检出很稀、跨了两个位置"被误判成停稳
-                         #   检出率低 → 加大到 3000
-TH_TX       = 0.004      # 这几次检出里 tx 的峰峰值 < 4mm 才算没动
-TH_TY       = 0.006      # ty 峰峰值 < 6mm。一直不出"停稳" → 放宽到 0.010
-TH_TZ       = 0.004      # tz 峰峰值 < 4mm。同上，可放宽到 0.008
+# ---------- D. 停稳判定 ----------
+NDET        = 8          # 看最近几次检出的波动
+STALE_MS    = 2000       # 这 NDET 次检出必须落在多少毫秒内
+TH_TX       = 0.004      # tx 峰峰值 < 4mm
+TH_TY       = 0.006      # ty 峰峰值 < 6mm（一直不出停稳 → 放宽到 0.010）
+TH_TZ       = 0.004      # tz 峰峰值 < 4mm（同上 → 0.008）
 
 # ---------- E. 有效数据门限 ----------
-TZ_MIN      = 0.08       # 距离下限（米）。太近看不清/出画面，直接不收
-TZ_MAX      = 0.90       # 距离上限（米）
-MIN_TAG_PX  = 110        # 标签像素宽下限。
-                         #   小于这个值 PnP 会进双解翻转区，位姿不可信
-                         #   640x480 下 48mm 码约等于 0.345m
-                         #   换 320 分辨率要跟着减半成 55
+TZ_MIN      = 0.08
+TZ_MAX      = 0.90
+MIN_TAG_PX  = 55         # 320x240 专用（640 时是 110）
+                         #   320 下 48mm 码：0.30m→63px，0.18m→105px
+                         #   所以可标定范围约 0.34 ~ 0.17 m
 
-# ---------- F. 拟合与出结果的条件 ----------
-MIN_POINTS  = 4          # 至少收几个点才允许出最终结果。
-                         #   3 个点拟合直线残差必然为 0，看不出问题
-                         #   4 个点起残差才有意义
-MIN_SPAN    = 0.15       # 首尾点距离跨度至少多少米（影响斜率精度）
-                         #   0.10 = 勉强；0.15 = 推荐；0.20 = 很好
-GOOD_RMS    = 0.003      # 残差上限（米）。超了就不出最终结果
-                         #   0.001 = 数据极干净
-                         #   0.003 = 可用
-                         #   0.010 = 推的时候板歪了/高度变了
+# ---------- F. 拟合条件 ----------
+MIN_POINTS  = 4          # 至少几个点（3 点残差必然为 0）
+MIN_SPAN    = 0.15       # 首尾跨度至少多少米
+GOOD_RMS    = 0.003      # 残差上限（米）
 
 # ---------- G. 其它 ----------
-LOST_RESET_MS = 3000     # 标签连续丢失多久（毫秒）就中断当前批
-IMU_SIGN      = 1.0      # IMU pitch 符号。
-                         #   验收（车倾斜 3° 看 d1）不过就改 -1.0
-                         #   ★ 改这个必须回脚本 1 重新标定
+LOST_RESET_MS = 3000     # 标签丢失多久中断当前批
+IMU_SIGN      = 1.0      # IMU pitch 符号（验收不过改 -1.0，然后重新标定）
 
-# ---------- H. 串口帧格式（与电控 H7 的 uart_api 严格对齐）----------
-#  一帧 8 字节：
-#     [0]  'D'  = 0x44
-#     [1]  'X'  = 0x58
-#     [2]  LEN  = payload 长度 = 4
-#     [3..6]    float32 小端（pitch，单位：度）
-#     [7]  CRC8 = 覆盖前 7 字节（含帧头 D X LEN）
-#
-#  CRC8 参数：poly = 0x07，init = 0x00，无反转、无末尾异或
-#             —— 和电控 vis_crc8() 逐位一致，这个不能改
-HDR0           = 0x44     # 'D'
-HDR1           = 0x58     # 'X'
-PAYLOAD_LEN    = 4        # 只装一个 float
-FRAME_MAX      = 20       # 和电控 VIS_FRAME_MAX 一致，用于防越界
-FRAME_LEN      = 3 + PAYLOAD_LEN + 1      # = 8 字节
+RX_DRAIN_N    = 80       # 一帧连读几次串口（一次只给 1 字节）
+DEBUG         = True     # 打印每秒统计
 
-PITCH_UNIT_DEG = True     # ★ 电控发的是"度"（imu->Angles.pitch），
-                          #   这里转成弧度再交给拟合。
-                          #   如果以后电控改成直接发弧度，把它设成 False
+# ---------- H. 串口帧格式（与电控 uart_api 严格对齐）----------
+#  ['D']['X'][LEN=4][float32 pitch(度)][CRC8]   共 8 字节
+#  CRC8: poly 0x07, init 0x00, 不反转, 不末尾异或，覆盖前 7 字节
+HDR0           = 0x44
+HDR1           = 0x58
+PAYLOAD_LEN    = 4
+FRAME_MAX      = 20
+FRAME_LEN      = 3 + PAYLOAD_LEN + 1      # 8
+
+PITCH_UNIT_DEG = True
+
+
+# ==================================================================
+#  CRC8
+# ==================================================================
+def _crc8(buf, n):
+    """CRC-8/ATM：poly 0x07, init 0x00，必须和电控 vis_crc8() 一致"""
+    crc = 0
+    for i in range(n):
+        crc ^= buf[i]
+        for _ in range(8):
+            if crc & 0x80:
+                crc = ((crc << 1) ^ 0x07) & 0xFF
+            else:
+                crc = (crc << 1) & 0xFF
+    return crc
 
 
 # ==================================================================
 #  串口接收
 # ==================================================================
-_rx_buf = bytearray()     # 攒半截帧用的缓冲区
-
-
-def _crc8(buf, n):
-    """
-    CRC-8/ATM：poly = 0x07，init = 0x00
-    必须和电控的 vis_crc8() 完全一致，否则一帧都校验不过。
-    """
-    crc = 0
-    for i in range(n):
-        crc ^= buf[i]                    # 先异或进当前字节
-        for _ in range(8):               # 再逐位处理
-            if crc & 0x80:               # 最高位是 1
-                crc = ((crc << 1) ^ 0x07) & 0xFF
-            else:                        # 最高位是 0
-                crc = (crc << 1) & 0xFF
-    return crc
+_rx_buf     = bytearray()
+_rx_bytes   = 0           # 累计原始字节（诊断）
+_err_cnt    = 0           # uart 异常计数
 
 
 def recv_value():
@@ -151,88 +121,83 @@ def recv_value():
     电控 → K230：从字节流里拼出一帧，返回 pitch【弧度】。
     一帧完整的都没有 → 返回 None。
 
-    帧格式：['D']['X'][LEN=4][float 4B][CRC8]  共 8 字节
-
-    为什么需要它：串口只给字节顺序，不告诉你哪几个字节是一帧。
-    所以要靠帧头定位、靠 LEN 定长、靠 CRC8 确认。
+    ⚠ 三个坑：
+      1. MicroPython 的 bytearray 不支持 del 切片 → 用切片赋值
+      2. uart.read(n) 一次只返回 1 字节 → 调用方要循环多次
+      3. uart.read() 不带参数会阻塞 → 禁用
     """
-    global _rx_buf
+    global _rx_buf, _rx_bytes, _err_cnt
 
-    # ---- 1. 把硬件里积压的字节搬进缓冲区（不阻塞）----
+    # ---- 1. 收字节 ----
     try:
-        n = uart.any()               # 现在有几个字节可读
-    except Exception:
+        n = uart.any()
+    except Exception as e:
+        _err_cnt += 1
+        if _err_cnt <= 3 or (_err_cnt % 500) == 0:
+            print("# uart.any() 异常 x%d: %s" % (_err_cnt, e))
         n = 0
+
     if n:
         try:
-            d = uart.read(n)         # 只读这些，不会卡住
-        except Exception:
+            d = uart.read(n)
+        except Exception as e:
+            _err_cnt += 1
+            if _err_cnt <= 3 or (_err_cnt % 500) == 0:
+                print("# uart.read() 异常 x%d: %s" % (_err_cnt, e))
             d = None
         if d:
+            _rx_bytes += len(d)
             _rx_buf.extend(d)
-            if len(_rx_buf) > 256:   # 防垃圾堆积爆内存
-                del _rx_buf[0:len(_rx_buf) - 256]
+            if len(_rx_buf) > 4096:
+                _rx_buf = _rx_buf[-4096:]
 
     val = None
 
     # ---- 2. 反复找帧、解帧 ----
     while True:
-        # 2.1 找帧头 'D''X'
+        # 2.1 找帧头
         i = -1
         for k in range(len(_rx_buf) - 1):
             if _rx_buf[k] == HDR0 and _rx_buf[k + 1] == HDR1:
                 i = k
                 break
 
-        # 2.2 没找到：只留最后 1 字节（可能是半个 'DX'）
+        # 2.2 没找到：只留最后 1 字节
         if i < 0:
             if len(_rx_buf) > 1:
-                del _rx_buf[0:len(_rx_buf) - 1]
+                _rx_buf = _rx_buf[-1:]
             break
 
-        # 2.3 至少要 3 字节，才能读到 LEN 那个字节
+        # 2.3 不够读 LEN
         if len(_rx_buf) - i < 3:
-            if i:
-                del _rx_buf[0:i]     # 帧头之前的垃圾先删掉
+            _rx_buf = _rx_buf[i:]
             break
 
-        plen  = _rx_buf[i + 2]       # payload 长度
-        total = 3 + plen + 1         # 帧头2 + LEN1 + payload + CRC1
+        plen  = _rx_buf[i + 2]
+        total = 3 + plen + 1
 
-        # 2.4 长度非法 → 这个 'DX' 是数据里巧合出现的，丢 1 字节重找
+        # 2.4 长度非法：假帧头
         if total > FRAME_MAX:
-            del _rx_buf[0:i + 1]
+            _rx_buf = _rx_buf[i + 1:]
             continue
 
-        # 2.5 整帧还没收齐 → 等下次调用接着拼
+        # 2.5 整帧还没收齐
         if len(_rx_buf) - i < total:
-            if i:
-                del _rx_buf[0:i]
+            _rx_buf = _rx_buf[i:]
             break
 
-        # 2.6 校验：CRC 覆盖前 total-1 字节（含帧头）
-        crc_calc = _crc8(_rx_buf[i:i + total - 1], total - 1)
-        crc_recv = _rx_buf[i + total - 1]
-
-        if crc_calc == crc_recv:
-            # ✅ 校验通过 = 真帧
+        # 2.6 CRC 校验
+        if _crc8(_rx_buf[i:i + total - 1], total - 1) == _rx_buf[i + total - 1]:
             if plen == PAYLOAD_LEN:
-                # 取 payload 的 4 字节，解成 float
                 raw = struct.unpack('<f', bytes(_rx_buf[i + 3:i + 7]))[0]
-
-                # ★ 度 → 弧度（电控发的是度）
                 if PITCH_UNIT_DEG:
                     raw = raw * 0.017453292519943295
-
-                # 弧度范围检查：pitch 不会超过 ±1.6 rad（≈±91°）
                 if -1.6 < raw < 1.6:
                     val = raw
-
-            del _rx_buf[0:i + total]
-            continue                 # 继续清缓冲，要最新的那个
+            _rx_buf = _rx_buf[i + total:]
+            continue
         else:
-            # ❌ 假帧头：只丢 1 字节，避免把藏在后面的真帧头一起删了
-            del _rx_buf[0:i + 1]
+            _rx_buf = _rx_buf[i + 1:]
 
     return val
 
@@ -243,9 +208,6 @@ def recv_value():
 def fit(pts):
     """
     对 (tz, ty) 拟合直线  ty = a·tz + b
-    pts: [[tz, ty], ...]
-    返回 (a, b, 残差rms)
-
     物理含义：
         a = −tanθ      →  θ = atan(−a)
         b = h/cosθ     →  h = b·cosθ
@@ -259,7 +221,7 @@ def fit(pts):
         sxy += p[0] * p[1]
 
     den = n * sxx - sx * sx
-    if abs(den) < 1e-12:             # 所有点挤在一起，斜率无意义
+    if abs(den) < 1e-12:
         return 0.0, 0.0, 0.0
 
     a = (n * sxy - sx * sy) / den
@@ -273,12 +235,12 @@ def fit(pts):
 
 
 def span_of(pts):
-    """首尾点的距离跨度（米），用来判断数据铺得够不够开"""
+    """首尾点的距离跨度（米）"""
     return max(p[0] for p in pts) - min(p[0] for p in pts)
 
 
 def progress(pts):
-    """每收一个点打一行进度，让你知道现在拟合得怎么样"""
+    """每收一个点打一行进度"""
     if len(pts) < 2:
         return
     a, b, rms = fit(pts)
@@ -288,14 +250,13 @@ def progress(pts):
 
 
 def final_block(pts, imu_n, imu_sum, imu_lo, imu_hi):
-    """打最终结果，包括可以直接抄进脚本 2 的两个常数"""
+    """打最终结果，包括直接抄进实战脚本的两个常数"""
     a, b, rms = fit(pts)
     th_cam = math.atan(-a)
     sp = span_of(pts)
 
-    # P0 = 本次标定期间 IMU 的均值（已经是弧度）
     P0 = (imu_sum / imu_n) if imu_n else None
-    jit = (imu_hi - imu_lo) if imu_n else 0.0      # 抖动 = 最大值 − 最小值
+    jit = (imu_hi - imu_lo) if imu_n else 0.0
 
     th_mount = (th_cam - IMU_SIGN * P0) if P0 is not None else None
 
@@ -311,7 +272,7 @@ def final_block(pts, imu_n, imu_sum, imu_lo, imu_hi):
               % (math.degrees(P0), math.degrees(jit), imu_n))
         print("   θ_mount = %+.3f deg = %+.5f rad"
               % (math.degrees(th_mount), th_mount))
-        print("   ---- 抄进脚本 2 ----")
+        print("   ---- 抄进实战脚本 ----")
         print("   IMU_SIGN    = %.1f" % IMU_SIGN)
         print("   THETA_MOUNT = %+.5f" % th_mount)
     else:
@@ -322,28 +283,30 @@ def final_block(pts, imu_n, imu_sum, imu_lo, imu_hi):
               % math.degrees(jit))
     if rms > GOOD_RMS:
         print("   ⚠ 残差偏大：推标签时高度变了 / 板歪了 / 云台动了")
+    if sp < MIN_SPAN:
+        print("   ⚠ 跨度 %.3f m 小于 %.3f，斜率精度不够"
+              % (sp, MIN_SPAN))
     print("  ==========================================")
 
 
 # ==================================================================
-#  全局状态（放在 try 外面，这样任何异常都能打印现有结果）
+#  全局状态（放 try 外面，异常时也能打印现有结果）
 # ==================================================================
-pts      = []            # 已完成的点 [[tz, ty], ...]
+pts      = []
 
-imu_n    = 0             # 收到过多少帧 IMU
-imu_sum  = 0.0           # IMU 累加（用于算 P0 平均值）
-imu_lo   = 9.0           # IMU 最小值（用于算抖动）
-imu_hi   = -9.0          # IMU 最大值
+imu_n    = 0
+imu_sum  = 0.0
+imu_lo   = 9.0
+imu_hi   = -9.0
 
-# ---- 批采集状态机：idle → collect → wait_move → … ----
-state    = 'idle'        # idle=空闲等停稳 / collect=正在采 / wait_move=等移动
-cnt      = 0             # 当前批已经采了几行
-acc_tz   = 0.0           # 当前批 tz 累加（用于算均值）
-acc_ty   = 0.0           # 当前批 ty 累加
-batch_tz0 = 0.0          # 当前批开始时的 tz（用来判断有没有中途移动）
-last_tz  = None          # 上一批完成时的 tz 均值（用来判断移动）
-point_id = 0             # 点编号
-done     = False         # 最终结果是否已经打印过
+state    = 'idle'
+cnt      = 0
+acc_tz   = 0.0
+acc_ty   = 0.0
+batch_tz0 = 0.0
+last_tz  = None
+point_id = 0
+done     = False
 
 
 # ==================================================================
@@ -351,22 +314,62 @@ done     = False         # 最终结果是否已经打印过
 # ==================================================================
 sensor = None
 try:
-    # ---------------- 相机初始化 ----------------
+    # ---------------- 相机 ----------------
     sensor = Sensor(width=DETECT_WIDTH, height=DETECT_HEIGHT)
     sensor.reset()
     sensor.set_framesize(width=DETECT_WIDTH, height=DETECT_HEIGHT)
-    sensor.set_pixformat(Sensor.GRAYSCALE)    # AprilTag 只需要灰度
-    Display.init(Display.VIRT, width=DETECT_WIDTH, height=DETECT_HEIGHT,
-                 fps=60, to_ide=True)
+    sensor.set_pixformat(Sensor.GRAYSCALE)
+    Display.init(Display.ST7701, to_ide=False)   # 小屏直出，帧率更高
     sensor.run()
 
+    # ---------------- ★ UART 在相机之后创建 ----------------
+    fpioa = FPIOA()
+    fpioa.set_function(11, FPIOA.UART2_TXD)
+    fpioa.set_function(12, FPIOA.UART2_RXD)
+    uart = UART(UART.UART2, 115200)
+
+    print("# ================ 标定脚本 v5.0 ================")
+    print("# 分辨率 %dx%d   MIN_TAG_PX=%d   每帧连读 %d 次"
+          % (DETECT_WIDTH, DETECT_HEIGHT, MIN_TAG_PX, RX_DRAIN_N))
+
+    # ---------------- 启动自检 ----------------
+    print("# 自检：测 500ms 串口接收（期望约 400 字节）...")
+    _t0  = time.ticks_ms()
+    _tot = 0
+    _ex  = None
+    while time.ticks_diff(time.ticks_ms(), _t0) < 500:
+        try:
+            _n = uart.any()
+            if _n:
+                _d = uart.read(_n)
+                if _d:
+                    _tot += len(_d)
+        except Exception as e:
+            _ex = e
+            break
+
+    if _ex is not None:
+        print("# ✗ 自检失败：uart 异常 -> %s" % _ex)
+    elif _tot == 0:
+        print("# ✗ 自检失败：0 字节。查接线 / 共地 / 电控没发")
+    elif _tot < 200:
+        print("# △ 自检偏低：%d 字节（期望 400）" % _tot)
+    else:
+        print("# ✓ 自检通过：%d 字节" % _tot)
+    print("")
+
+    # ---------------- 主循环 ----------------
     fps = time.clock()
 
-    n        = 0         # 帧计数
-    p0       = 0.0       # 最近一次收到的 IMU pitch（弧度）
+    n        = 0
+    p0       = 0.0       # 最近一次收到的 pitch（弧度）
     win      = []        # 最近 NDET 次检出：(tx, ty, tz, 时间戳)
-    loss_ms  = 0         # 最近一次看到标签的时刻
-    small_n  = 0         # 标签太小的计数（用于限流报警）
+    loss_ms  = 0
+    small_n  = 0
+
+    stat_ms    = time.ticks_ms()
+    last_bytes = 0
+    sec        = 0
 
     print("point,tz,ty,tx,w,p0")
     print("# 就绪：推到位置停住，会自动采集 %d 行然后停" % N_PER_POINT)
@@ -379,21 +382,29 @@ try:
         now = time.ticks_ms()
 
         # ----------------------------------------------------
-        # 1. 收 IMU，顺便统计均值/抖动
+        # 1. ★ 收 IMU：连读 80 次，每解出一帧都计入统计
         # ----------------------------------------------------
-        v = recv_value()
-        if v is not None:
-            p0 = v
-            imu_n += 1
-            imu_sum += v
-            if v < imu_lo: imu_lo = v
-            if v > imu_hi: imu_hi = v
+        for _k in range(RX_DRAIN_N):
+            _r = recv_value()
+            if _r is not None:
+                p0 = _r
+                imu_n += 1
+                imu_sum += _r
+                if _r < imu_lo: imu_lo = _r
+                if _r > imu_hi: imu_hi = _r
+            if (_k & 7) == 0:
+                os.exitpoint()
 
-        # ---- 诊断（不需要可整段删掉）----
-        # 每 200 帧报一次 IMU 收帧情况，用来确认新协议通没通
-        if n % 200 == 0:
-            print("# IMU 帧=%d  p0=%.5f rad (%.2f°)"
-                  % (imu_n, p0, math.degrees(p0)))
+        # ----------------------------------------------------
+        # 1.5 每秒统计
+        # ----------------------------------------------------
+        if DEBUG and time.ticks_diff(now, stat_ms) >= 1000:
+            sec += 1
+            bps = _rx_bytes - last_bytes
+            print("# [%2ds] 字节 %d/s  IMU累计 %d 帧  p0=%.3f°"
+                  % (sec, bps, imu_n, math.degrees(p0)))
+            last_bytes = _rx_bytes
+            stat_ms = now
 
         # ----------------------------------------------------
         # 2. 找画面里面积最大的标签
@@ -402,12 +413,11 @@ try:
         best_a = 0
         for t in img.find_apriltags(fx=f_x, fy=f_y, cx=c_x, cy=c_y):
             r = t.rect()
-            a = r[2] * r[3]                    # 外接矩形面积
+            a = r[2] * r[3]
             if a > best_a:
                 best_a, best = a, t
 
         if best is None:
-            # ---- 没检出：不清窗口，只处理"长时间丢失" ----
             if loss_ms and time.ticks_diff(now, loss_ms) > LOST_RESET_MS:
                 if state == 'collect':
                     print("# 点 #%d 中断（标签丢失）" % point_id)
@@ -418,26 +428,23 @@ try:
             loss_ms = now
             r = best.rect()
 
-            # PnP 输出，乘 SIZE 转成米
-            tx = best.x_translation() * SIZE   # 左右
-            ty = best.y_translation() * SIZE   # 上下（相机系）
-            tz = best.z_translation() * SIZE   # 沿光轴（这套固件恒为负）
-            w  = r[2]                          # 标签像素宽
+            tx = best.x_translation() * SIZE
+            ty = best.y_translation() * SIZE
+            tz = best.z_translation() * SIZE
+            w  = r[2]
 
-            # 三维距离，用于门限（恒正，和姿态无关）
             dist = math.sqrt(tx * tx + ty * ty + tz * tz)
 
             img.draw_rectangle([r[0], r[1], r[2], r[3]], color=255)
 
             if w < MIN_TAG_PX:
-                # ---- 太小：不采，定期报警 ----
                 small_n += 1
                 if small_n % 50 == 0:
-                    print("# 太小 w=%d < %d，不采（靠近些或换大码）"
+                    print("# 太小 w=%d < %d，不采（靠近些）"
                           % (w, MIN_TAG_PX))
             else:
                 # --------------------------------------------
-                # 3. 停稳判定：看最近 NDET 次「检出」的波动
+                # 3. 停稳判定
                 # --------------------------------------------
                 win.append((tx, ty, tz, now))
                 if len(win) > NDET:
@@ -446,7 +453,7 @@ try:
                 ok = False
                 if len(win) == NDET:
                     dt = time.ticks_diff(win[-1][3], win[0][3])
-                    if dt <= STALE_MS:                 # 不能隔太久
+                    if dt <= STALE_MS:
                         xs = [q[0] for q in win]
                         ys = [q[1] for q in win]
                         zs = [q[2] for q in win]
@@ -456,11 +463,7 @@ try:
                             ok = True
 
                 if ok:
-                    # ==================================
-                    # 4. 状态机
-                    # ==================================
-
-                    # 4.1 在"等移动"状态：判断你有没有挪位置
+                    # 4.1 等移动状态：判断有没有挪位置
                     if state == 'wait_move':
                         if last_tz is not None and abs(tz - last_tz) > MOVE_DZ:
                             state = 'idle'
@@ -476,7 +479,7 @@ try:
                         point_id += 1
                         print("# ======== 点 #%d 开始 ========" % point_id)
 
-                    # 4.3 采集中：每帧打一行，采满就收
+                    # 4.3 采集中
                     if state == 'collect':
                         cnt += 1
                         acc_tz += tz
@@ -492,11 +495,9 @@ try:
                             print("# ======== 点 #%d 完成: tz=%.5f ty=%.5f ========"
                                   % (point_id, m_tz, m_ty))
 
-                            # ---- 这一批的均值并入拟合 ----
                             pts.append([m_tz, m_ty, 1])
                             progress(pts)
 
-                            # ---- 条件够了就出最终结果 ----
                             if (not done and len(pts) >= MIN_POINTS
                                     and span_of(pts) >= MIN_SPAN):
                                 a, b, rms = fit(pts)
@@ -505,23 +506,21 @@ try:
                                                 imu_lo, imu_hi)
                                     done = True
                 else:
-                    # 4.4 没停稳：只是暂停；真移动了就中断当前批
                     if state == 'collect' and abs(tz - batch_tz0) > MOVE_DZ:
                         print("# 点 #%d 中断（移动了）" % point_id)
                         state = 'idle'
 
         Display.show_image(img)
-        if n % 100 == 0:              # 每 100 帧回收一次内存
+        if n % 100 == 0:
             gc.collect()
 
-# ---------------- 退出时也要打印 ----------------
+# ---------------- 退出时也打印 ----------------
 except KeyboardInterrupt:
     print("user stop")
-    if len(pts) >= 2:                 # 至少 2 个点才能拟合
+    if len(pts) >= 2:
         final_block(pts, imu_n, imu_sum, imu_lo, imu_hi)
 
 except BaseException as e:
-    # IDE 点“停止”抛的是 'IDE interrupt'，会走到这里
     print("Exception '%s'" % e)
     if len(pts) >= 2:
         final_block(pts, imu_n, imu_sum, imu_lo, imu_hi)
