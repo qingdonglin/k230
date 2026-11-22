@@ -1,27 +1,22 @@
 # ==================================================================
-#  脚本 1/2  v5.0 —— θ_mount 标定（批采集模式 + 电控 H7 协议）
+#  脚本 1/2  v5.2 —— θ_mount 标定（批采集 + 稳定确认期 + 电控 H7 协议）
 # ==================================================================
-#  【相对 v4.2 的改动】
-#    ① 分辨率 640x480 → 320x240（和实战脚本一致）
-#       MIN_TAG_PX 110 → 55
-#    ② UART 改成"相机/显示初始化之后"再创建
-#       （有些固件会在 Sensor 初始化时重置 FPIOA，提前建的 UART 会失效）
-#    ③ ★ 收串口改成一帧连读 80 次
-#       这个固件 uart.read(n) 一次只返回 1 字节，
-#       只读一次的话每秒只能收到 30 字节（应该 800）
-#    ④ 连读循环里插 os.exitpoint()，IDE 点"停止"能立刻响应
-#    ⑤ IMU 统计改成"每解出一帧就计入"，P0 均值才准
-#    ⑥ 新增启动自检：相机起来后测 500ms 能收多少字节
-#
 #  【流程】
-#     停稳 → 打印 8 行 → 自动停止打印 →（你移动标签）
-#          → 检测到位置变了 → 等下一次停稳 → 再打印 8 行 …
+#     手停住 → 稳定判定通过 → 稳定确认期(SETTLE_MS) → 采 8 行
+#            → 停 →（你移动）→ 检测到位置变了 → 等下一次稳定 …
 #     每一批 8 行 = 一个点，批结束自动并入直线拟合
 #
 #  【输出】
 #     # 开头的行  → 提示信息
 #     数字行      → CSV，可直接粘进 Excel
 #     point, tz, ty, tx, w, p0
+#
+#  【关键约束（踩过的坑）】
+#     • K230 串口【没有接收中断】，只能轮询
+#     • uart.read(n) 一次只返回 1 字节 → 必须一帧连读 80 次
+#     • uart.read() 不带参数会【阻塞】，禁用
+#     • bytearray 不支持 del 切片 → 用切片赋值
+#     • UART 必须在相机/显示初始化之后创建
 # ==================================================================
 
 import time, math, os, gc
@@ -54,19 +49,26 @@ MOVE_DZ     = 0.020      # 判定"你移动了"的距离阈值（米）
                          #   每次只移 1.5cm → 改成 0.012
                          #   手抖误触发 → 加大到 0.03
 
-# ---------- D. 停稳判定 ----------
-NDET        = 8          # 看最近几次检出的波动
+# ---------- D. 停稳判定（初判）----------
+NDET        = 8          # 看最近几次检出的波动（30fps 下 8 次 ≈ 0.27 秒）
 STALE_MS    = 2000       # 这 NDET 次检出必须落在多少毫秒内
 TH_TX       = 0.004      # tx 峰峰值 < 4mm
-TH_TY       = 0.006      # ty 峰峰值 < 6mm（一直不出停稳 → 放宽到 0.010）
+TH_TY       = 0.006      # ty 峰峰值 < 6mm（一直不出稳定 → 放宽到 0.010）
 TH_TZ       = 0.004      # tz 峰峰值 < 4mm（同上 → 0.008）
+
+# ---------- D2. 稳定确认期（复核）----------
+SETTLE_MS   = 1500       # 初判通过后再等多少毫秒才开打
+                         #   0    = 老行为（立刻打）
+                         #   1500 = 推荐
+                         #   3000 = 更保守
+                         #   期间又动了 → 回退重新等
 
 # ---------- E. 有效数据门限 ----------
 TZ_MIN      = 0.08
 TZ_MAX      = 0.90
 MIN_TAG_PX  = 55         # 320x240 专用（640 时是 110）
                          #   320 下 48mm 码：0.30m→63px，0.18m→105px
-                         #   所以可标定范围约 0.34 ~ 0.17 m
+                         #   可标定范围约 0.34 ~ 0.17 m
 
 # ---------- F. 拟合条件 ----------
 MIN_POINTS  = 4          # 至少几个点（3 点残差必然为 0）
@@ -78,7 +80,6 @@ LOST_RESET_MS = 3000     # 标签丢失多久中断当前批
 IMU_SIGN      = 1.0      # IMU pitch 符号（验收不过改 -1.0，然后重新标定）
 
 RX_DRAIN_N    = 80       # 一帧连读几次串口（一次只给 1 字节）
-DEBUG         = True     # 打印每秒统计
 
 # ---------- H. 串口帧格式（与电控 uart_api 严格对齐）----------
 #  ['D']['X'][LEN=4][float32 pitch(度)][CRC8]   共 8 字节
@@ -112,7 +113,7 @@ def _crc8(buf, n):
 #  串口接收
 # ==================================================================
 _rx_buf     = bytearray()
-_rx_bytes   = 0           # 累计原始字节（诊断）
+_rx_bytes   = 0           # 累计原始字节（保留备用）
 _err_cnt    = 0           # uart 异常计数
 
 
@@ -299,14 +300,17 @@ imu_sum  = 0.0
 imu_lo   = 9.0
 imu_hi   = -9.0
 
-state    = 'idle'
-cnt      = 0
-acc_tz   = 0.0
-acc_ty   = 0.0
+# ---- 批采集状态机：idle → settle → collect → wait_move → … ----
+state     = 'idle'       # idle=等稳定 / settle=稳定确认中
+                         # collect=正在采 / wait_move=等移动
+cnt       = 0
+acc_tz    = 0.0
+acc_ty    = 0.0
 batch_tz0 = 0.0
-last_tz  = None
-point_id = 0
-done     = False
+last_tz   = None
+settle_ms = 0            # 进入"稳定确认期"的时刻
+point_id  = 0
+done      = False
 
 
 # ==================================================================
@@ -319,7 +323,7 @@ try:
     sensor.reset()
     sensor.set_framesize(width=DETECT_WIDTH, height=DETECT_HEIGHT)
     sensor.set_pixformat(Sensor.GRAYSCALE)
-    Display.init(Display.ST7701, to_ide=False)   # 小屏直出，帧率更高
+    Display.init(Display.VIRT, width=DETECT_WIDTH, height=DETECT_HEIGHT, fps=60, to_ide=True)#只ide
     sensor.run()
 
     # ---------------- ★ UART 在相机之后创建 ----------------
@@ -328,9 +332,16 @@ try:
     fpioa.set_function(12, FPIOA.UART2_RXD)
     uart = UART(UART.UART2, 115200)
 
-    print("# ================ 标定脚本 v5.0 ================")
-    print("# 分辨率 %dx%d   MIN_TAG_PX=%d   每帧连读 %d 次"
-          % (DETECT_WIDTH, DETECT_HEIGHT, MIN_TAG_PX, RX_DRAIN_N))
+    print("# ================ 标定脚本 v5.2 ================")
+    print("# 相机 %dx%d   f=(%.2f, %.2f)   c=(%.2f, %.2f)"
+          % (DETECT_WIDTH, DETECT_HEIGHT, f_x, f_y, c_x, c_y))
+    print("# 尺寸 SIZE=%.4f m   MIN_TAG_PX=%d" % (SIZE, MIN_TAG_PX))
+    print("# 初判 NDET=%d 次 / TH=(%.3f, %.3f, %.3f) m"
+          % (NDET, TH_TX, TH_TY, TH_TZ))
+    print("# 稳定确认期 SETTLE_MS=%d ms" % SETTLE_MS)
+    print("# 拟合 MIN_POINTS=%d  MIN_SPAN=%.2f m  GOOD_RMS=%.1f mm"
+          % (MIN_POINTS, MIN_SPAN, GOOD_RMS * 1000))
+    print("# 串口 每帧连读 %d 次" % RX_DRAIN_N)
 
     # ---------------- 启动自检 ----------------
     print("# 自检：测 500ms 串口接收（期望约 400 字节）...")
@@ -367,12 +378,9 @@ try:
     loss_ms  = 0
     small_n  = 0
 
-    stat_ms    = time.ticks_ms()
-    last_bytes = 0
-    sec        = 0
-
     print("point,tz,ty,tx,w,p0")
-    print("# 就绪：推到位置停住，会自动采集 %d 行然后停" % N_PER_POINT)
+    print("# 就绪：推到位置停住，等稳定确认后会采 %d 行" % N_PER_POINT)
+    print("")
 
     while True:
         fps.tick()
@@ -396,17 +404,6 @@ try:
                 os.exitpoint()
 
         # ----------------------------------------------------
-        # 1.5 每秒统计
-        # ----------------------------------------------------
-        if DEBUG and time.ticks_diff(now, stat_ms) >= 1000:
-            sec += 1
-            bps = _rx_bytes - last_bytes
-            #print("# [%2ds] 字节 %d/s  IMU累计 %d 帧  p0=%.3f°"
-                  #% (sec, bps, imu_n, math.degrees(p0)))
-            last_bytes = _rx_bytes
-            stat_ms = now
-
-        # ----------------------------------------------------
         # 2. 找画面里面积最大的标签
         # ----------------------------------------------------
         best = None
@@ -421,6 +418,8 @@ try:
             if loss_ms and time.ticks_diff(now, loss_ms) > LOST_RESET_MS:
                 if state == 'collect':
                     print("# 点 #%d 中断（标签丢失）" % point_id)
+                elif state == 'settle':
+                    print("# 稳定确认中断（标签丢失）")
                 state = 'idle'
                 win = []
                 loss_ms = 0
@@ -444,7 +443,7 @@ try:
                           % (w, MIN_TAG_PX))
             else:
                 # --------------------------------------------
-                # 3. 停稳判定
+                # 3. 停稳判定（初判）
                 # --------------------------------------------
                 win.append((tx, ty, tz, now))
                 if len(win) > NDET:
@@ -463,23 +462,36 @@ try:
                             ok = True
 
                 if ok:
+                    # ==================================
+                    # 4. 状态机
+                    # ==================================
+
                     # 4.1 等移动状态：判断有没有挪位置
                     if state == 'wait_move':
                         if last_tz is not None and abs(tz - last_tz) > MOVE_DZ:
                             state = 'idle'
                             print("# 检测到移动，等你停稳")
 
-                    # 4.2 空闲 → 开始新的一批
+                    # 4.2 空闲 → 进入"稳定确认期"
                     if state == 'idle':
-                        state = 'collect'
-                        cnt = 0
-                        acc_tz = 0.0
-                        acc_ty = 0.0
-                        batch_tz0 = tz
-                        point_id += 1
-                        print("# ======== 点 #%d 开始 ========" % point_id)
+                        state = 'settle'
+                        settle_ms = now
+                        print("# 检测到稳定，等 %.1f 秒确认..."
+                              % (SETTLE_MS / 1000.0))
 
-                    # 4.3 采集中
+                    # 4.3 稳定确认期 → 熬够时间才开始采
+                    if state == 'settle':
+                        if time.ticks_diff(now, settle_ms) >= SETTLE_MS:
+                            state = 'collect'
+                            cnt = 0
+                            acc_tz = 0.0
+                            acc_ty = 0.0
+                            batch_tz0 = tz
+                            point_id += 1
+                            print("# ======== 点 #%d 开始采集 ========"
+                                  % point_id)
+
+                    # 4.4 采集中：每帧打一行，采满就收
                     if state == 'collect':
                         cnt += 1
                         acc_tz += tz
@@ -506,7 +518,16 @@ try:
                                                 imu_lo, imu_hi)
                                     done = True
                 else:
-                    if state == 'collect' and abs(tz - batch_tz0) > MOVE_DZ:
+                    # ==================================
+                    # 4.5 不稳定
+                    # ==================================
+                    if state == 'settle':
+                        # 确认期被打断 → 回退，重新等
+                        state = 'idle'
+                        print("# 稳定被打断，重新等")
+                    elif (state == 'collect' and
+                          abs(tz - batch_tz0) > MOVE_DZ):
+                        # 采集中真移动了 → 中断当前批
                         print("# 点 #%d 中断（移动了）" % point_id)
                         state = 'idle'
 
