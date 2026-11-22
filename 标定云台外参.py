@@ -401,8 +401,8 @@ try:
         if DEBUG and time.ticks_diff(now, stat_ms) >= 1000:
             sec += 1
             bps = _rx_bytes - last_bytes
-            print("# [%2ds] 字节 %d/s  IMU累计 %d 帧  p0=%.3f°"
-                  % (sec, bps, imu_n, math.degrees(p0)))
+            #print("# [%2ds] 字节 %d/s  IMU累计 %d 帧  p0=%.3f°"
+                  #% (sec, bps, imu_n, math.degrees(p0)))
             last_bytes = _rx_bytes
             stat_ms = now
 

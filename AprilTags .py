@@ -1,5 +1,5 @@
 # ==================================================================
-#  实战主程序  v5.0  ——  AprilTag 测高度差 + 电控 H7 双向串口
+#  实战主程序  v5.1  ——  AprilTag 测高度差 + 电控 H7 双向串口
 # ==================================================================
 #  【功能】
 #    1. 从电控收 pitch（度），转弧度
@@ -15,8 +15,8 @@
 #
 #  【使用流程】
 #     ① 先跑标定脚本，得到 IMU_SIGN 和 THETA_MOUNT，填到下面
-#     ② 本程序启动后，看自检和每秒统计是否正常
-#     ③ 正常后把 DEBUG 设成 False，跑正式
+#     ② 启动后看自检是否通过、参数打印是否正确
+#     ③ 正式跑时把 DEBUG 设成 False
 #
 #  【本版关键约束（踩过的坑）】
 #     • K230 串口【没有接收中断】，只能轮询
@@ -36,8 +36,8 @@ from media.media import *
 # ==================================================================
 #  ① 运行开关
 # ==================================================================
-DEBUG       = True      # True = 打印每秒统计 / 逐帧数据（调试用）
-                        # False = 只在启动时打几行，正式跑用
+DEBUG       = True      # True  = 打印每帧数据（调试用）
+                        # False = 只在启动时打参数，正式跑用
 USE_DISPLAY = True      # False = 不开屏幕，可再省一点时间
 
 # ==================================================================
@@ -55,14 +55,14 @@ c_y = 123.6
 # ==================================================================
 SIZE = 0.024      # 半码长(米) = 黑框外边长 ÷ 2
 D3   = 0.0155     # 码底 → 头部平台面
-D2   = 0.0595     # 零点偏移（"齐平"时校准）
+D2   = 0.0525     # 零点偏移（"齐平"时校准）
 
 # ==================================================================
 #  ④ ★ 标定结果（跑完标定脚本后填这里）
 # ==================================================================
 IMU_SIGN    = 1.0        # pitch 正方向若和相机相反 → -1.0
                          #   ★ 改这个必须重新标定
-THETA_MOUNT = 0.00000    # 相机相对云台的安装角（弧度）
+THETA_MOUNT = +0.01962    # 相机相对云台的安装角（弧度）
 
 # ==================================================================
 #  ⑤ 运行时参数
@@ -72,7 +72,7 @@ TZ_MIN      = 0.08          # 距离下限（米）
 TZ_MAX      = 0.90          # 距离上限（米）
 ALPHA       = 0.25          # EMA 系数（越小越稳越慢）
 MEDIAN_N    = 7             # 中值窗口帧数（奇数）
-PRINT_EVERY = 20            # 每多少帧打一行完整数据
+PRINT_EVERY = 20            # 调试时每多少帧打一行
 EDGE_MARGIN = 0             # 标签离画面边缘的最小像素
 IMU_TIMEOUT_MS = 1000       # 多久没收到 IMU 判 LOST
 
@@ -126,7 +126,7 @@ def send_value(v):
 #  接收：电控 → K230（pitch，转弧度）
 # ==================================================================
 _rx_buf     = bytearray()
-_rx_bytes   = 0           # 累计原始字节（诊断用）
+_rx_bytes   = 0           # 累计原始字节（保留备用）
 _hex_dumped = False       # 原始字节是否已打印
 _err_cnt    = 0           # uart 异常计数
 
@@ -232,40 +232,6 @@ def recv_value():
 
 
 # ==================================================================
-#  旋转矩阵（只为打印 uup，检查标签有没有贴歪）
-# ==================================================================
-def _rot_x(a):
-    c, s = math.cos(a), math.sin(a)
-    return ((1.0, 0.0, 0.0), (0.0, c, -s), (0.0, s, c))
-
-
-def _rot_y(a):
-    c, s = math.cos(a), math.sin(a)
-    return ((c, 0.0, s), (0.0, 1.0, 0.0), (-s, 0.0, c))
-
-
-def _rot_z(a):
-    c, s = math.cos(a), math.sin(a)
-    return ((c, -s, 0.0), (s, c, 0.0), (0.0, 0.0, 1.0))
-
-
-def _mm(A, B):
-    return ((A[0][0]*B[0][0] + A[0][1]*B[1][0] + A[0][2]*B[2][0],
-             A[0][0]*B[0][1] + A[0][1]*B[1][1] + A[0][2]*B[2][1],
-             A[0][0]*B[0][2] + A[0][1]*B[1][2] + A[0][2]*B[2][2]),
-            (A[1][0]*B[0][0] + A[1][1]*B[1][0] + A[1][2]*B[2][0],
-             A[1][0]*B[0][1] + A[1][1]*B[1][1] + A[1][2]*B[2][1],
-             A[1][0]*B[0][2] + A[1][1]*B[1][2] + A[1][2]*B[2][2]),
-            (A[2][0]*B[0][0] + A[2][1]*B[1][0] + A[2][2]*B[2][0],
-             A[2][0]*B[0][1] + A[2][1]*B[1][1] + A[2][2]*B[2][1],
-             A[2][0]*B[0][2] + A[2][1]*B[1][2] + A[2][2]*B[2][2]))
-
-
-def build_R(rx, ry, rz):
-    return _mm(_mm(_rot_z(rz), _rot_y(ry)), _rot_x(rx))
-
-
-# ==================================================================
 #  主程序
 # ==================================================================
 sensor = None
@@ -278,7 +244,7 @@ try:
 
     # ---------------- 显示 ----------------
     if USE_DISPLAY:
-        Display.init(Display.ST7701, to_ide=False)   # 小屏直出，最快
+        Display.init(Display.VIRT, width=DETECT_WIDTH, height=DETECT_HEIGHT, fps=60, to_ide=True)#只ide
 
     sensor.run()
 
@@ -290,11 +256,20 @@ try:
     fpioa.set_function(12, FPIOA.UART2_RXD)
     uart = UART(UART.UART2, 115200)
 
-    print("# ================ 实战程序 v5.0 ================")
-    print("# 分辨率 %dx%d  显示 %s  调试 %s"
-          % (DETECT_WIDTH, DETECT_HEIGHT,
-             "ST7701" if USE_DISPLAY else "关闭",
-             "开" if DEBUG else "关"))
+    # ---------------- 启动参数打印 ----------------
+    print("# ================ 实战程序 v5.1 ================")
+    print("# 相机 %dx%d   f=(%.2f, %.2f)   c=(%.2f, %.2f)"
+          % (DETECT_WIDTH, DETECT_HEIGHT, f_x, f_y, c_x, c_y))
+    print("# 几何 SIZE=%.4f m   D3=%.4f m   D2=%.4f m"
+          % (SIZE, D3, D2))
+    print("# 标定 IMU_SIGN=%+.1f   THETA_MOUNT=%+.5f rad (%+.3f°)"
+          % (IMU_SIGN, THETA_MOUNT, math.degrees(THETA_MOUNT)))
+    print("# 标签 TAG_ID=%s   TZ=[%.2f, %.2f] m   ALPHA=%.2f   MEDIAN_N=%d"
+          % (str(TAG_ID), TZ_MIN, TZ_MAX, ALPHA, MEDIAN_N))
+    print("# 显示 %s   调试 %s   每帧连读 %d 次"
+          % ("ST7701" if USE_DISPLAY else "关闭",
+             "开" if DEBUG else "关",
+             RX_DRAIN_N))
 
     # ---------------- 启动自检：500ms 收字节 ----------------
     print("# 自检：测 500ms 串口接收（期望约 400 字节）...")
@@ -332,15 +307,6 @@ try:
     imu_ms    = 0         # 最近一次收到的时刻
     imu_lost  = True      # 是否已超时
 
-    # 诊断统计
-    imu_cnt    = 0
-    stat_ms    = time.ticks_ms()
-    last_bytes = 0
-    last_imu   = 0
-    last_n     = 0
-    sec        = 0
-    got_sum    = 0
-
     while True:
         fps.tick()
         os.exitpoint()
@@ -353,46 +319,23 @@ try:
         #    （每 8 次插 exitpoint，保证 IDE 点"停止"能立刻响应）
         # ----------------------------------------------------
         v = None
-        _b_before = _rx_bytes
         for _k in range(RX_DRAIN_N):
             _r = recv_value()
             if _r is not None:
                 v = _r
             if (_k & 7) == 0:
                 os.exitpoint()
-        got_sum += _rx_bytes - _b_before
 
         if v is not None:
             imu_pitch = v
             imu_ms = now
             imu_lost = False
-            imu_cnt += 1
         elif (not imu_lost) and time.ticks_diff(now, imu_ms) > IMU_TIMEOUT_MS:
             imu_lost = True
             # 注意：不清零 imu_pitch，继续用最后已知值更安全
 
         # ----------------------------------------------------
-        # 2. 调试统计
-        # ----------------------------------------------------
-        if DEBUG and time.ticks_diff(now, stat_ms) >= 1000:
-            sec += 1
-            bps  = _rx_bytes - last_bytes
-            ifps = imu_cnt - last_imu
-            lps  = n - last_n
-            per  = (got_sum / lps) if lps else 0.0
-            print("# [%2ds] 字节 %d/s  帧 %d/s  循环 %d 次/s  每轮 %.1f 字节"
-                  "  p0=%+.3f°  imu=%s"
-                  % (sec, bps, ifps, lps, per,
-                     math.degrees(imu_pitch),
-                     "LOST" if imu_lost else "OK"))
-            last_bytes = _rx_bytes
-            last_imu   = imu_cnt
-            last_n     = n
-            got_sum    = 0
-            stat_ms    = now
-
-        # ----------------------------------------------------
-        # 3. 找面积最大的目标标签
+        # 2. 找面积最大的目标标签
         # ----------------------------------------------------
         best = None
         best_a = 0
@@ -412,7 +355,7 @@ try:
 
             if in_view:
                 # ==========================================
-                # 4. PnP 原始输出（乘 SIZE 转米）
+                # 3. PnP 原始输出（乘 SIZE 转米）
                 # ==========================================
                 tx = best.x_translation() * SIZE
                 ty = best.y_translation() * SIZE
@@ -424,7 +367,7 @@ try:
                         and ty == ty and tz == tz and dist_raw == dist_raw):
 
                     # ==========================================
-                    # 5. ★ 相机俯仰角（每帧现算）
+                    # 4. ★ 相机俯仰角（每帧现算）
                     # ==========================================
                     theta  = THETA_MOUNT + IMU_SIGN * imu_pitch
                     SIN_TH = math.sin(theta)
@@ -440,7 +383,7 @@ try:
                     d1_raw = h_platform + D2
 
                     # ==========================================
-                    # 6. 中值 + EMA
+                    # 5. 中值 + EMA
                     # ==========================================
                     d1_buf.append(d1_raw)
                     if len(d1_buf) > MEDIAN_N:
@@ -457,7 +400,7 @@ try:
                         d1_f = 0.0
 
                     # ==========================================
-                    # 7. 发串口
+                    # 6. 发串口
                     # ==========================================
                     send_value(d1_f)
 
@@ -467,27 +410,21 @@ try:
                     img.draw_cross(best.cx(), best.cy(), color=(0, 255, 0))
 
                     # ==========================================
-                    # 8. 逐帧打印（限流）
+                    # 7. 调试打印（限流）
                     # ==========================================
                     if DEBUG and (n % PRINT_EVERY == 0):
-                        R = build_R(best.x_rotation(),
-                                    best.y_rotation(),
-                                    best.z_rotation())
-                        uup = (R[0][1], R[1][1], R[2][1])
-
-                        print("#%d tx=%+.4f ty=%+.4f tz=%+.4f"
-                              " uup=(%+.2f,%+.2f,%+.2f)"
-                              % (n, tx, ty, tz, uup[0], uup[1], uup[2]))
-                        print("     D=%.4f h=%+.4f hp=%+.4f"
-                              " | d1=%+.4f d1f=%+.4f"
-                              " | th=%+.2f P0=%+.2f imu=%s"
-                              % (D, h, h_platform, d1_raw, d1_f,
+                        print("#%d tx=%+.4f ty=%+.4f tz=%+.4f w=%d"
+                              % (n, tx, ty, tz, r[2]))
+                        print("     D=%.4f h=%+.4f | d1=%+.4f d1f=%+.4f"
+                              " | th=%+.2f p0=%+.2f imu=%s | D2建议=%.4f"
+                              % (D, h, d1_raw, d1_f,
                                  math.degrees(theta),
                                  math.degrees(imu_pitch),
-                                 "LOST" if imu_lost else "OK"))
+                                 "LOST" if imu_lost else "OK",
+                                 SIZE + D3 - h))
 
         # ----------------------------------------------------
-        # 9. 推屏幕
+        # 8. 推屏幕
         # ----------------------------------------------------
         if USE_DISPLAY:
             Display.show_image(img)
