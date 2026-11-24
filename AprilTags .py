@@ -1,29 +1,23 @@
 # ==================================================================
-#  实战主程序  v5.1  ——  AprilTag 测高度差 + 电控 H7 双向串口
+#  实战主程序  v5.3  ——  AprilTag 测高度差 + 电控 H7 双向串口
 # ==================================================================
-#  【功能】
-#    1. 从电控收 pitch（度），转弧度
-#    2. 每帧算相机俯仰角 theta = THETA_MOUNT + IMU_SIGN * pitch
-#    3. 用 theta 把 PnP 的 (ty, tz) 解成高度差 d1
-#    4. 中值 + EMA 平滑，发回电控
+#  【v5.3】
+#    ★ H_FLUSH 改名 H_FIX
+#    ★ 新增"建议 H_FIX"打印：齐平时把它抄进 H_FIX 即可
+#       建议 H_FIX = 当前 h（令 d1 = 0 的那个值）
 #
-#  【协议】(必须和电控 uart_api.c 完全一致)
+#  【几何】
+#      h  = ty·cosθ + tz·sinθ      投影到世界竖直方向
+#      d1 = h − H_FIX              减去齐平零点
+#
+#  【协议】
 #     收： ['D']['X'][LEN=4][float32 pitch(度)][CRC8]   8 字节
 #     发： ['D']['X'][LEN=4][float32 d1(米)]  [CRC8]   8 字节
-#     CRC8: poly 0x07, init 0x00, 不反转, 不末尾异或
-#           覆盖前 7 字节（含帧头 D X LEN）
+#     CRC8: poly 0x07, init 0x00, 覆盖前 7 字节（含帧头）
 #
-#  【使用流程】
-#     ① 先跑标定脚本，得到 IMU_SIGN 和 THETA_MOUNT，填到下面
-#     ② 启动后看自检是否通过、参数打印是否正确
-#     ③ 正式跑时把 DEBUG 设成 False
-#
-#  【本版关键约束（踩过的坑）】
-#     • K230 串口【没有接收中断】，只能轮询
-#     • uart.read(n) 一次只返回 1 字节 → 必须一帧连读 80 次
-#     • uart.read() 不带参数会【阻塞】，禁用
-#     • bytearray 不支持 del 切片 → 用切片赋值
-#     • 分辨率用 320x240（640 帧率只有 12，串口会丢数据
+#  【标定流程】
+#     ① 跑标定脚本，得到 IMU_SIGN 和 THETA_MOUNT
+#     ② 让标签和车平台物理齐平，把「建议H_FIX」抄进 H_FIX
 # ==================================================================
 
 import time, math, os, gc
@@ -51,18 +45,22 @@ c_x = 160.2
 c_y = 123.6
 
 # ==================================================================
-#  ③ 尺寸常量（卡尺量，不能用标称值）
+#  ③ 几何常数（只剩两个）
 # ==================================================================
-SIZE = 0.024      # 半码长(米) = 黑框外边长 ÷ 2
-D3   = 0.0155     # 码底 → 头部平台面
-D2   = 0.0525     # 零点偏移（"齐平"时校准）
+SIZE     = 0.024      # 半码长(米) = 黑框外边长 ÷ 2
+                      #   ★ PnP 的"标尺"，改它所有距离按比例变
+
+H_FIX    = -0.0021    # ★ 零点：标签与车平台"齐平"时量到的 h
+                      #   怎么得到：让两者齐平，看调试行的
+                      #             「建议H_FIX=」，抄到这里。
+                      #   旧版等效值 = SIZE + D3 − D2
 
 # ==================================================================
 #  ④ ★ 标定结果（跑完标定脚本后填这里）
 # ==================================================================
 IMU_SIGN    = 1.0        # pitch 正方向若和相机相反 → -1.0
                          #   ★ 改这个必须重新标定
-THETA_MOUNT = +0.01962    # 相机相对云台的安装角（弧度）
+THETA_MOUNT = +0.02654   # 相机相对云台的安装角（弧度）
 
 # ==================================================================
 #  ⑤ 运行时参数
@@ -244,7 +242,8 @@ try:
 
     # ---------------- 显示 ----------------
     if USE_DISPLAY:
-        Display.init(Display.VIRT, width=DETECT_WIDTH, height=DETECT_HEIGHT, fps=60, to_ide=True)#只ide
+        Display.init(Display.VIRT, width=DETECT_WIDTH, height=DETECT_HEIGHT,
+                     fps=60, to_ide=True)           # 只 IDE 预览
 
     sensor.run()
 
@@ -257,17 +256,17 @@ try:
     uart = UART(UART.UART2, 115200)
 
     # ---------------- 启动参数打印 ----------------
-    print("# ================ 实战程序 v5.1 ================")
+    print("# ================ 实战程序 v5.3 ================")
     print("# 相机 %dx%d   f=(%.2f, %.2f)   c=(%.2f, %.2f)"
           % (DETECT_WIDTH, DETECT_HEIGHT, f_x, f_y, c_x, c_y))
-    print("# 几何 SIZE=%.4f m   D3=%.4f m   D2=%.4f m"
-          % (SIZE, D3, D2))
+    print("# 几何 SIZE=%.4f m   H_FIX=%+.4f m"
+          % (SIZE, H_FIX))
     print("# 标定 IMU_SIGN=%+.1f   THETA_MOUNT=%+.5f rad (%+.3f°)"
           % (IMU_SIGN, THETA_MOUNT, math.degrees(THETA_MOUNT)))
     print("# 标签 TAG_ID=%s   TZ=[%.2f, %.2f] m   ALPHA=%.2f   MEDIAN_N=%d"
           % (str(TAG_ID), TZ_MIN, TZ_MAX, ALPHA, MEDIAN_N))
     print("# 显示 %s   调试 %s   每帧连读 %d 次"
-          % ("ST7701" if USE_DISPLAY else "关闭",
+          % ("VIRT/IDE" if USE_DISPLAY else "关闭",
              "开" if DEBUG else "关",
              RX_DRAIN_N))
 
@@ -373,14 +372,17 @@ try:
                     SIN_TH = math.sin(theta)
                     COS_TH = math.cos(theta)
 
-                    # 两式联立，D 已消掉：
-                    #   ty =  D·sinθ + h·cosθ
-                    #   tz = −D·cosθ + h·sinθ
-                    h = ty * COS_TH + tz * SIN_TH      # 码中心相对相机的高度
-                    D = ty * SIN_TH - tz * COS_TH      # 水平距离
+                    # 把 (ty, tz) 投影到世界竖直方向
+                    #   θ=0   → h = ty
+                    #   θ=90° → h = tz
+                    h = ty * COS_TH + tz * SIN_TH
 
-                    h_platform = h - SIZE - D3
-                    d1_raw = h_platform + D2
+                    # 减去"齐平"时的零点
+                    d1_raw = h - H_FIX
+
+                    # 建议的 H_FIX：令当前读数变成 0 的那个值
+                    # （数值上就等于 h，这里写清楚便于抄写）
+                    h_fix_suggest = H_FIX + d1_raw
 
                     # ==========================================
                     # 5. 中值 + EMA
@@ -415,13 +417,14 @@ try:
                     if DEBUG and (n % PRINT_EVERY == 0):
                         print("#%d tx=%+.4f ty=%+.4f tz=%+.4f w=%d"
                               % (n, tx, ty, tz, r[2]))
-                        print("     D=%.4f h=%+.4f | d1=%+.4f d1f=%+.4f"
-                              " | th=%+.2f p0=%+.2f imu=%s | D2建议=%.4f"
-                              % (D, h, d1_raw, d1_f,
+                        print("     h=%+.4f | d1=%+.4f d1f=%+.4f"
+                              " | th=%+.2f p0=%+.2f imu=%s"
+                              " | 建议H_FIX=%+.4f"
+                              % (h, d1_raw, d1_f,
                                  math.degrees(theta),
                                  math.degrees(imu_pitch),
                                  "LOST" if imu_lost else "OK",
-                                 SIZE + D3 - h))
+                                 h_fix_suggest))
 
         # ----------------------------------------------------
         # 8. 推屏幕
