@@ -18,7 +18,7 @@
 #     • bytearray 不支持 del 切片 → 用切片赋值
 #     • UART 必须在相机/显示初始化之后创建
 # ==================================================================
-
+#
 import time, math, os, gc
 import struct
 from machine import UART, FPIOA
