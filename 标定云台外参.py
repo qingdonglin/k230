@@ -40,7 +40,7 @@ c_x = 160.2
 c_y = 123.6
 
 # ---------- B. 标签尺寸（卡尺量）----------
-SIZE = 0.024             # 半码长(米) = 黑框外边长 ÷ 2
+SIZE = 0.0235             # 半码长(米) = 黑框外边长 ÷ 2
                          #   64mm 码填 0.032；70mm 码填 0.035
 
 # ---------- C. 批采集节奏 ----------
@@ -66,7 +66,7 @@ SETTLE_MS   = 1500       # 初判通过后再等多少毫秒才开打
 # ---------- E. 有效数据门限 ----------
 TZ_MIN      = 0.08
 TZ_MAX      = 0.90
-MIN_TAG_PX  = 55         # 320x240 专用（640 时是 110）
+MIN_TAG_PX  = 45         # 320x240 专用（640 时是 110）
                          #   320 下 48mm 码：0.30m→63px，0.18m→105px
                          #   可标定范围约 0.34 ~ 0.17 m
 
@@ -267,7 +267,7 @@ def final_block(pts, imu_n, imu_sum, imu_lo, imu_hi):
           % (len(pts), sp, rms * 1000))
     print("   a = %+.5f   b = %+.5f" % (a, b))
     print("   θ_cam = %+.3f deg" % math.degrees(th_cam))
-
+    print("   sinθ_cam = %+.6f" % math.sin(th_cam))
     if P0 is not None:
         print("   P0    = %+.3f deg  (抖动 %.3f deg, IMU %d 帧)"
               % (math.degrees(P0), math.degrees(jit), imu_n))
